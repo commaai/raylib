@@ -202,7 +202,6 @@ struct color_correction_values * read_correction_values(void) {
   TRACELOG(LOG_INFO, "COMMA: No color calibraion files found");
 
 err:
-  if (f != NULL) fclose(f);
   if (ccv != NULL) free(ccv);
   return NULL;
 }
