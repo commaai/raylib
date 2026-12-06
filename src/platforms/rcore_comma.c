@@ -438,9 +438,17 @@ static int turn_screen_on () {
     return -1;
   }
 
+  max_brightness = (int)((max_brightness / 100.0 ) * 65.0);
+  // each write sends the panel a command, which waits behind any other the display is sending, like magic's screen
+  // calibration as the UI starts: when magic has set it already, there's nothing to send
+  unsigned long brightness = 0;
+  f = fopen("/sys/class/backlight/panel0-backlight/brightness", "r");
+  bool set = f && fscanf(f, "%lu", &brightness) == 1 && brightness == max_brightness;
+  if (f) fclose(f);
+  if (set) return 0;
+
   f = open_with_retry("/sys/class/backlight/panel0-backlight/brightness", "w");
   if (f) {
-    max_brightness = (int)((max_brightness / 100.0 ) * 65.0);
     fprintf(f, "%lu", max_brightness);
     fclose(f);
   } else {
