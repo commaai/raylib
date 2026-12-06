@@ -370,15 +370,21 @@ static int init_drm (const char *dev_path) {
     return -1;
   }
 
+  // the modes the connector was last probed with: probing reads the panel's modes again under the panel's lock, which
+  // waits behind any command the display is sending, like magic's screen calibration as the UI starts. whoever got the
+  // master first probed it already; if no one did, probe it
   drmModeConnector *connector = NULL;
   drmModeRes *res = drmModeGetResources(platform.drm.fd);
-  for (int i = 0; i < res->count_connectors; i++) {
-    connector = drmModeGetConnector(platform.drm.fd, res->connectors[i]);
-    if (connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
-      break;
+  for (int probe = 0; probe < 2 && !connector; probe++) {
+    for (int i = 0; i < res->count_connectors; i++) {
+      connector = probe ? drmModeGetConnector(platform.drm.fd, res->connectors[i])
+                        : drmModeGetConnectorCurrent(platform.drm.fd, res->connectors[i]);
+      if (connector && connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
+        break;
+      }
+      drmModeFreeConnector(connector);
+      connector = NULL;
     }
-    drmModeFreeConnector(connector);
-    connector = NULL;
   }
   if (!connector) {
     TRACELOG(LOG_WARNING, "COMMA: Failed to get a drm connector");
