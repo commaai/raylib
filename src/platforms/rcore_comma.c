@@ -51,6 +51,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <sys/socket.h>
@@ -469,7 +470,17 @@ static int init_screen(void) {
 }
 
 static int init_touch(const char *dev_path) {
-  platform.touch.fd = open(dev_path, O_RDONLY|O_NONBLOCK);
+  const char *touch_paths[] = {
+    "/dev/input/by-path/platform-894000.i2c-event",
+    dev_path,
+    "/dev/input/event1",
+  };
+  platform.touch.fd = -1;
+  for (int i = 0; i < (int)(sizeof(touch_paths) / sizeof(touch_paths[0])); i++) {
+    if (!touch_paths[i]) continue;
+    platform.touch.fd = open(touch_paths[i], O_RDONLY | O_NONBLOCK);
+    if (platform.touch.fd >= 0) break;
+  }
   if (platform.touch.fd < 0) {
     TRACELOG(LOG_WARNING, "COMMA: Failed to open touch device at %s", dev_path);
     return -1;
@@ -487,8 +498,15 @@ static int init_touch(const char *dev_path) {
       platform.canonical_zero = origin == 1;
     }
   } else {
-    TRACELOG(LOG_WARNING, "COMMA: Failed to open screen origin");
-    platform.canonical_zero = false;
+    FILE *mf = fopen("/sys/firmware/devicetree/base/model", "r");
+    char model[128] = {0};
+    if (mf) {
+      size_t n = fread(model, 1, sizeof(model) - 1, mf);
+      model[n] = '\0';
+      fclose(mf);
+    }
+    platform.canonical_zero = (strstr(model, "mici") != NULL);
+    TRACELOG(LOG_INFO, "COMMA: som_id unavailable, using devicetree model -> canonical_zero=%d", (int)platform.canonical_zero);
   }
 
   for (int i = 0; i < MAX_TOUCH_POINTS; ++i) {
@@ -738,12 +756,32 @@ void DisableCursor(void) {
   CORE.Input.Mouse.cursorHidden = true;
 }
 
-// show a framebuffer at the next vblank, and wait for it
+typedef struct {
+  bool done;
+  unsigned int frame;
+} comma_page_flip_ctx;
+
+static void comma_page_flip_handler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void *data) {
+  (void)fd;
+  (void)sec;
+  (void)usec;
+  if (data) {
+    comma_page_flip_ctx *ctx = (comma_page_flip_ctx *)data;
+    ctx->frame = frame;
+    ctx->done = true;
+  }
+}
+
+// show a framebuffer at the next vblank, and wait for flip completion
 static bool present_framebuffer(uint32_t framebuffer) {
+  static uint32_t vblank_id = 0;
+  comma_page_flip_ctx flip = {0};
+  bool used_page_flip = false;
+
   // Closing another client's DRM file can remove the active framebuffer and
   // disable the CRTC. Restore it when page flipping is no longer possible.
   if (platform.drm.needs_modeset ||
-      drmModePageFlip(platform.drm.fd, platform.drm.crtc_id, framebuffer, 0, NULL) != 0) {
+      drmModePageFlip(platform.drm.fd, platform.drm.crtc_id, framebuffer, DRM_MODE_PAGE_FLIP_EVENT, &flip) != 0) {
     if (!platform.drm.needs_modeset) TRACELOG(LOG_WARNING, "COMMA: Failed to page flip");
     if (drmModeSetCrtc(platform.drm.fd, platform.drm.crtc_id, framebuffer, 0, 0, &platform.drm.connector_id, 1, &platform.drm.mode) != 0) {
       TRACELOG(LOG_WARNING, "COMMA: Failed to set CRTC");
@@ -751,19 +789,38 @@ static bool present_framebuffer(uint32_t framebuffer) {
       return false;
     }
     platform.drm.needs_modeset = false;
+  } else {
+    used_page_flip = true;
   }
 
-  static uint32_t vblank_id = 0;
-  drmVBlank v = {0};
-  v.request.type = DRM_VBLANK_RELATIVE;
-  v.request.sequence = 1;
-  drmWaitVBlank(platform.drm.fd, &v);
-  if (platform.debug_mode) {
-    if ((v.reply.sequence - vblank_id) > 1) {
-      TRACELOG(LOG_WARNING, "%i FRAME(s) DROPPED!", (v.reply.sequence - vblank_id) - 1);
+  uint32_t seq = vblank_id;
+  if (used_page_flip) {
+    drmEventContext ev = {0};
+    ev.version = DRM_EVENT_CONTEXT_VERSION;
+    ev.page_flip_handler = comma_page_flip_handler;
+    while (!flip.done) {
+      struct pollfd pfd = { .fd = platform.drm.fd, .events = POLLIN };
+      int pr = poll(&pfd, 1, 100);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (pr == 0) break;
+      drmHandleEvent(platform.drm.fd, &ev);
     }
+    if (flip.done) seq = flip.frame;
+  } else {
+    drmVBlank v = {0};
+    v.request.type = DRM_VBLANK_RELATIVE;
+    v.request.sequence = 1;
+    drmWaitVBlank(platform.drm.fd, &v);
+    seq = v.reply.sequence;
   }
-  vblank_id = v.reply.sequence;
+
+  if (platform.debug_mode && (seq - vblank_id) > 1) {
+    TRACELOG(LOG_WARNING, "%i FRAME(s) DROPPED!", (seq - vblank_id) - 1);
+  }
+  vblank_id = seq;
   return true;
 }
 

@@ -45,9 +45,19 @@ typedef struct {
   size_t size;
 } ion_buffer;
 
+typedef struct {
+  uint32_t handle;
+  uint32_t pitch;
+  uint64_t size;
+  uint8_t *map;
+} drm_dumb_buffer;
+
 static struct {
+  bool use_dumb;
   int ion_fd, rotator_fd;
   ion_buffer target, panel[2];
+  uint8_t *dumb_target;
+  drm_dumb_buffer dumb_panel[2];
   uint32_t framebuffers[2];  // of the panel buffers, on the platform's own DRM fd
   int back;
 } display = {.ion_fd = -1, .rotator_fd = -1};
@@ -76,17 +86,80 @@ static void ion_free(ion_buffer *buffer) {
   *buffer = (ion_buffer){0};
 }
 
+static int dumb_alloc(drm_dumb_buffer *buf, int width, int height) {
+  struct drm_mode_create_dumb creq = {
+    .width = (uint32_t)width,
+    .height = (uint32_t)height,
+    .bpp = 32,
+  };
+  if (ioctl(platform.drm.render_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) return -errno;
+  buf->handle = creq.handle;
+  buf->pitch = creq.pitch;
+  buf->size = creq.size;
+
+  struct drm_mode_map_dumb mreq = {.handle = buf->handle};
+  if (ioctl(platform.drm.render_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) return -errno;
+
+  void *map = mmap(NULL, buf->size, PROT_READ | PROT_WRITE, MAP_SHARED, platform.drm.render_fd, mreq.offset);
+  if (map == MAP_FAILED) return -errno;
+  buf->map = (uint8_t *)map;
+  memset(buf->map, 0, buf->size);
+  return 0;
+}
+
+static void dumb_free(drm_dumb_buffer *buf) {
+  if (buf->map) munmap(buf->map, buf->size);
+  if (buf->handle && platform.drm.render_fd >= 0) {
+    struct drm_mode_destroy_dumb dreq = {.handle = buf->handle};
+    ioctl(platform.drm.render_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+  }
+  *buf = (drm_dumb_buffer){0};
+}
+
 static void display_close(void) {
-  // the framebuffers go with the platform's DRM fd
-  for (int i = 0; i < 2; i++) ion_free(&display.panel[i]);
-  ion_free(&display.target);
-  if (display.rotator_fd >= 0) close(display.rotator_fd);
-  if (display.ion_fd >= 0) close(display.ion_fd);
+  if (display.use_dumb) {
+    for (int i = 0; i < 2; i++) {
+      if (display.framebuffers[i] && platform.drm.render_fd >= 0) {
+        drmModeRmFB(platform.drm.render_fd, display.framebuffers[i]);
+      }
+      dumb_free(&display.dumb_panel[i]);
+    }
+    free(display.dumb_target);
+  } else {
+    // the framebuffers go with the platform's DRM fd
+    for (int i = 0; i < 2; i++) ion_free(&display.panel[i]);
+    ion_free(&display.target);
+    if (display.rotator_fd >= 0) close(display.rotator_fd);
+    if (display.ion_fd >= 0) close(display.ion_fd);
+  }
   memset(&display, 0, sizeof(display));
   display.ion_fd = display.rotator_fd = -1;
 }
 
-static int display_setup(void) {
+static int display_setup_dumb(void) {
+  int panel_width = platform.drm.mode.hdisplay;
+  int panel_height = platform.drm.mode.vdisplay;
+  size_t target_bytes = (size_t)panel_height * (size_t)panel_width * 4;
+  size_t alloc_bytes = (target_bytes + 63) & ~(size_t)63;
+
+  display.use_dumb = true;
+  display.dumb_target = (uint8_t *)aligned_alloc(64, alloc_bytes);
+  if (!display.dumb_target) return -ENOMEM;
+  memset(display.dumb_target, 0, target_bytes);
+
+  for (int i = 0; i < 2; i++) {
+    int ret = dumb_alloc(&display.dumb_panel[i], panel_width, panel_height);
+    if (ret) return ret;
+    uint32_t handles[4] = {display.dumb_panel[i].handle};
+    uint32_t pitches[4] = {display.dumb_panel[i].pitch};
+    uint32_t offsets[4] = {0};
+    if (drmModeAddFB2(platform.drm.render_fd, panel_width, panel_height, DRM_FORMAT_ABGR8888, handles, pitches, offsets,
+                      &display.framebuffers[i], 0) != 0) return -errno;
+  }
+  return 0;
+}
+
+static int display_setup_ion(void) {
   int panel_width = platform.drm.mode.hdisplay;
   int panel_height = platform.drm.mode.vdisplay;
   struct v4l2_control rotate = {.id = V4L2_CID_ROTATE, .value = platform.canonical_zero ? 270 : 90};
@@ -127,9 +200,17 @@ static int display_setup(void) {
 // 0 or a negative errno
 static int display_init(void) {
   display.ion_fd = open("/dev/ion", O_RDWR | O_CLOEXEC);
-  if (display.ion_fd < 0) return -errno;
-  display.rotator_fd = open("/dev/video2", O_RDWR | O_CLOEXEC);  // sde_rotator, a v4l2 mem2mem device
-  int ret = display.rotator_fd < 0 ? -errno : display_setup();
+  if (display.ion_fd >= 0) {
+    display.rotator_fd = open("/dev/video2", O_RDWR | O_CLOEXEC);  // sde_rotator, a v4l2 mem2mem device
+    if (display.rotator_fd >= 0) {
+      int ret = display_setup_ion();
+      if (!ret) return 0;
+    }
+    display_close();
+  }
+
+  // Fallback for mainline Linux DRM/KMS without downstream /dev/ion or sde_rotator
+  int ret = display_setup_dumb();
   if (ret) display_close();
   return ret;
 }
@@ -137,7 +218,8 @@ static int display_init(void) {
 // the target to draw into, when it's width x height
 static uint8_t *display_target(int width, int height) {
   bool fits = width == platform.drm.mode.vdisplay && height == platform.drm.mode.hdisplay;
-  return fits ? display.target.map : NULL;
+  if (!fits) return NULL;
+  return display.use_dumb ? display.dumb_target : display.target.map;
 }
 
 // set a property of the CRTC to a blob, or clear it when data is NULL. 0 or a negative errno
@@ -186,8 +268,52 @@ static void rotator_restart(void) {
   ioctl(display.rotator_fd, VIDIOC_STREAMON, &capture);
 }
 
+static int display_rotate_cpu(uint32_t *framebuffer) {
+  const int W = platform.drm.mode.vdisplay;
+  const int H = platform.drm.mode.hdisplay;
+  const uint32_t *src = (const uint32_t *)display.dumb_target;
+  uint32_t *dst = (uint32_t *)display.dumb_panel[display.back].map;
+  const size_t dst_stride = display.dumb_panel[display.back].pitch / 4;
+  const int TILE = 16;
+
+  if (platform.canonical_zero) {
+    for (int py0 = 0; py0 < W; py0 += TILE) {
+      int py1 = (py0 + TILE < W) ? (py0 + TILE) : W;
+      for (int px0 = 0; px0 < H; px0 += TILE) {
+        int px1 = (px0 + TILE < H) ? (px0 + TILE) : H;
+        for (int py = py0; py < py1; py++) {
+          uint32_t *drow = dst + (size_t)py * dst_stride;
+          int sx = (W - 1) - py;
+          for (int px = px0; px < px1; px++) {
+            drow[px] = src[(size_t)((H - 1) - px) * W + sx];
+          }
+        }
+      }
+    }
+  } else {
+    for (int py0 = 0; py0 < W; py0 += TILE) {
+      int py1 = (py0 + TILE < W) ? (py0 + TILE) : W;
+      for (int px0 = 0; px0 < H; px0 += TILE) {
+        int px1 = (px0 + TILE < H) ? (px0 + TILE) : H;
+        for (int py = py0; py < py1; py++) {
+          uint32_t *drow = dst + (size_t)py * dst_stride;
+          for (int px = px0; px < px1; px++) {
+            drow[px] = src[(size_t)px * W + py];
+          }
+        }
+      }
+    }
+  }
+
+  __sync_synchronize();
+  *framebuffer = display.framebuffers[display.back];
+  return 0;
+}
+
 // rotate the target into the back panel buffer, and give its framebuffer to flip to. 0 or a negative errno
 static int display_rotate(uint32_t *framebuffer) {
+  if (display.use_dumb) return display_rotate_cpu(framebuffer);
+
   struct ion_flush_data flush = {.handle = display.target.handle, .vaddr = display.target.map, .length = display.target.size};
   struct ion_custom_data clean = {.cmd = ION_IOC_CLEAN_CACHES, .arg = (uintptr_t)&flush};
   if (ioctl(display.ion_fd, ION_IOC_CUSTOM, &clean)) return -errno;
