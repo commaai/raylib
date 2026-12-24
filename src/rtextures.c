@@ -1503,8 +1503,7 @@ Image ImageTextEx(Font font, const char *text, float fontSize, float spacing, Co
                 ImageDraw(&imText, font.glyphs[index].image, (Rectangle){ 0, 0, (float)font.glyphs[index].image.width, (float)font.glyphs[index].image.height }, rec, tint);
             }
 
-            if (font.glyphs[index].advanceX == 0) textOffsetX += (int)(font.recs[index].width + spacing);
-            else textOffsetX += font.glyphs[index].advanceX + (int)spacing;
+            textOffsetX += font.glyphs[index].advanceX + (int)spacing;
         }
 
         i += codepointByteCount;   // Move text bytes counter to next codepoint
