@@ -1,3 +1,4 @@
+import os
 import unittest
 
 import numpy as np
@@ -104,6 +105,25 @@ class TestCpu(unittest.TestCase):
       self.assertTrue((pixels[0] == red).all())
       self.assertTrue((pixels[-1] == white).all())
       rl.end_drawing()
+    finally:
+      rl.close_window()
+
+  def test_text_moves_by_glyph_advance(self):
+    path = os.path.join(os.path.dirname(__file__), "../../examples/text/resources/NotoSansTC-Regular.ttf")
+    rl.init_window(64, 64, "glyph advance")
+    try:
+      # 0x301 is a combining accent, which has no advance, so this is as wide as two e's
+      font = rl.load_font_ex(path, 48, [ord("e"), 0x301], 2)
+      self.assertEqual(rl.measure_text_ex(font, "e\u0301e", 48, 0).x, 36)
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      rl.draw_text_ex(font, "e\u0301e", rl.Vector2(0, 0), 48, 0, rl.WHITE)
+      screen = cpu.screen()[:, :, 0]
+      self.assertTrue(screen[:, 18:36].any())
+      self.assertFalse(screen[:, 36:].any())
+      rl.end_drawing()
+      rl.unload_font(font)
+      self.assertEqual(rl.measure_text_ex(rl.get_font_default(), "ee", 10, 0).x, 10)
     finally:
       rl.close_window()
 
