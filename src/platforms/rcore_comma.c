@@ -94,6 +94,8 @@ struct drm_platform {
 
   uint32_t connector_id;
   uint32_t crtc_id;
+  uint32_t plane_id;    // the primary plane and its FB_ID property, when frames are shown with atomic commits
+  uint32_t fb_id_prop;
   bool needs_modeset;
 
   drmModeModeInfo mode;
@@ -468,27 +470,20 @@ static int init_screen(void) {
   return turn_screen_on();
 }
 
+// the comma four's panel is mounted the other way around
+static bool is_comma_four(void) {
+  char model[32];
+  FILE *f = fopen("/sys/firmware/devicetree/base/model", "r");
+  bool ret = f && fgets(model, sizeof(model), f) && strcmp(model, "comma mici") == 0;
+  if (f) fclose(f);
+  return ret;
+}
+
 static int init_touch(const char *dev_path) {
   platform.touch.fd = open(dev_path, O_RDONLY|O_NONBLOCK);
   if (platform.touch.fd < 0) {
     TRACELOG(LOG_WARNING, "COMMA: Failed to open touch device at %s", dev_path);
     return -1;
-  }
-
-  FILE *fp = fopen("/sys/devices/platform/vendor/vendor:gpio-som-id/som_id", "r");
-  if (fp != NULL) {
-    int origin;
-    int ret = fscanf(fp, "%d", &origin);
-    fclose(fp);
-    if (ret != 1) {
-      TRACELOG(LOG_WARNING, "COMMA: Failed to test for screen origin");
-      return -1;
-    } else {
-      platform.canonical_zero = origin == 1;
-    }
-  } else {
-    TRACELOG(LOG_WARNING, "COMMA: Failed to open screen origin");
-    platform.canonical_zero = false;
   }
 
   for (int i = 0; i < MAX_TOUCH_POINTS; ++i) {
@@ -738,12 +733,23 @@ void DisableCursor(void) {
   CORE.Input.Mouse.cursorHidden = true;
 }
 
+// show a framebuffer at the next vblank. an atomic commit also waits for it, a page flip doesn't
+static int flip_framebuffer(uint32_t framebuffer) {
+  if (!platform.drm.fb_id_prop) return drmModePageFlip(platform.drm.fd, platform.drm.crtc_id, framebuffer, 0, NULL);
+
+  drmModeAtomicReq *req = drmModeAtomicAlloc();
+  if (!req) return -ENOMEM;
+  int ret = drmModeAtomicAddProperty(req, platform.drm.plane_id, platform.drm.fb_id_prop, framebuffer);
+  if (ret >= 0) ret = drmModeAtomicCommit(platform.drm.fd, req, 0, NULL);
+  drmModeAtomicFree(req);
+  return ret;
+}
+
 // show a framebuffer at the next vblank, and wait for it
 static bool present_framebuffer(uint32_t framebuffer) {
   // Closing another client's DRM file can remove the active framebuffer and
   // disable the CRTC. Restore it when page flipping is no longer possible.
-  if (platform.drm.needs_modeset ||
-      drmModePageFlip(platform.drm.fd, platform.drm.crtc_id, framebuffer, 0, NULL) != 0) {
+  if (platform.drm.needs_modeset || flip_framebuffer(framebuffer) != 0) {
     if (!platform.drm.needs_modeset) TRACELOG(LOG_WARNING, "COMMA: Failed to page flip");
     if (drmModeSetCrtc(platform.drm.fd, platform.drm.crtc_id, framebuffer, 0, 0, &platform.drm.connector_id, 1, &platform.drm.mode) != 0) {
       TRACELOG(LOG_WARNING, "COMMA: Failed to set CRTC");
@@ -756,7 +762,7 @@ static bool present_framebuffer(uint32_t framebuffer) {
   static uint32_t vblank_id = 0;
   drmVBlank v = {0};
   v.request.type = DRM_VBLANK_RELATIVE;
-  v.request.sequence = 1;
+  v.request.sequence = platform.drm.fb_id_prop ? 0 : 1;  // the atomic commit already waited, only read the count
   drmWaitVBlank(platform.drm.fd, &v);
   if (platform.debug_mode) {
     if ((v.reply.sequence - vblank_id) > 1) {
@@ -950,7 +956,7 @@ int InitPlatform(void) {
   CORE.Window.display.width = CORE.Window.screen.width;
   CORE.Window.display.height = CORE.Window.screen.height;
 
-  // drawn in landscape, the display's rotator turns it to the panel
+  // drawn in landscape, the display turns it to the panel
   CORE.Window.currentFbo.width = CORE.Window.screen.width;
   CORE.Window.currentFbo.height = CORE.Window.screen.height;
   CORE.Window.render.width = CORE.Window.currentFbo.width;
@@ -959,7 +965,9 @@ int InitPlatform(void) {
   CORE.Window.renderOffset.y = 0;
 
 
-  if (init_touch("/dev/input/event2")) {
+  platform.canonical_zero = is_comma_four();
+
+  if (init_touch("/dev/input/by-path/platform-894000.i2c-event")) {
     TRACELOG(LOG_FATAL, "COMMA: Failed to initialize touch device");
     return -1;
   }
