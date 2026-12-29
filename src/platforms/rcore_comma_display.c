@@ -6,8 +6,16 @@
 #include <sys/mman.h>
 #include <drm_fourcc.h>
 #include <linux/dma-buf.h>
-#include <linux/dma-heap.h>
 #include <linux/videodev2.h>
+
+// linux/dma-heap.h, which the wheels' build image is too old to have
+struct dma_heap_allocation_data {
+  __u64 len;
+  __u32 fd;
+  __u32 fd_flags;
+  __u64 heap_flags;
+};
+#define DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct dma_heap_allocation_data)
 
 // the msm ION interface of the 4.9 kernel (linux/ion.h, linux/msm_ion.h)
 typedef int ion_user_handle_t;
