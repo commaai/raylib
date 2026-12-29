@@ -372,15 +372,21 @@ static int init_drm (const char *dev_path) {
     return -1;
   }
 
+  // the modes the connector was last probed with: probing reads the panel's modes again under the panel's lock, which
+  // waits behind any command the display is sending, like magic's screen calibration as the UI starts. whoever got the
+  // master first probed it already; if no one did, probe it
   drmModeConnector *connector = NULL;
   drmModeRes *res = drmModeGetResources(platform.drm.fd);
-  for (int i = 0; i < res->count_connectors; i++) {
-    connector = drmModeGetConnector(platform.drm.fd, res->connectors[i]);
-    if (connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
-      break;
+  for (int probe = 0; probe < 2 && !connector; probe++) {
+    for (int i = 0; i < res->count_connectors; i++) {
+      connector = probe ? drmModeGetConnector(platform.drm.fd, res->connectors[i])
+                        : drmModeGetConnectorCurrent(platform.drm.fd, res->connectors[i]);
+      if (connector && connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
+        break;
+      }
+      drmModeFreeConnector(connector);
+      connector = NULL;
     }
-    drmModeFreeConnector(connector);
-    connector = NULL;
   }
   if (!connector) {
     TRACELOG(LOG_WARNING, "COMMA: Failed to get a drm connector");
@@ -440,9 +446,17 @@ static int turn_screen_on () {
     return -1;
   }
 
+  max_brightness = (int)((max_brightness / 100.0 ) * 65.0);
+  // each write sends the panel a command, which waits behind any other the display is sending, like magic's screen
+  // calibration as the UI starts: when magic has set it already, there's nothing to send
+  unsigned long brightness = 0;
+  f = fopen("/sys/class/backlight/panel0-backlight/brightness", "r");
+  bool set = f && fscanf(f, "%lu", &brightness) == 1 && brightness == max_brightness;
+  if (f) fclose(f);
+  if (set) return 0;
+
   f = open_with_retry("/sys/class/backlight/panel0-backlight/brightness", "w");
   if (f) {
-    max_brightness = (int)((max_brightness / 100.0 ) * 65.0);
     fprintf(f, "%lu", max_brightness);
     fclose(f);
   } else {

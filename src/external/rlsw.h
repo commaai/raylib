@@ -760,6 +760,7 @@ SWAPI void swGetFramebufferAttachmentParameteriv(SWattachment attachment, SWatta
 #include <stdlib.h>         // Required for: malloc(), free()
 #include <stddef.h>         // Required for: NULL, size_t, uint8_t, uint16_t, uint32_t...
 #include <math.h>           // Required for: sinf(), cosf(), floorf(), fabsf(), sqrtf(), roundf()
+#include <string.h>         // Required for: memcpy(), memset()
 
 // Simple log system to avoid printf() calls if required
 // NOTE: Avoiding those calls, also avoids const strings memory usage
@@ -2380,7 +2381,7 @@ static inline bool sw_texture_alloc(sw_texture_t *texture, const void *data, int
 
     if (data && !isDepth)
     {
-        for (int i = 0; i < newSize; i++) dst[i] = src[i];
+        memcpy(dst, src, newSize);
 
         if (pixelAlpha != SW_PIXEL_ALPHA_NONE)
         {
@@ -2394,7 +2395,7 @@ static inline bool sw_texture_alloc(sw_texture_t *texture, const void *data, int
     }
     else
     {
-        for (int i = 0; i < newSize; i++) dst[i] = 0;
+        memset(dst, 0, newSize);
     }
 
     texture->readColor8 = readColor8;

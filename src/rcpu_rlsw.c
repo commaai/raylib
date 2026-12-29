@@ -236,7 +236,18 @@ static uint8_t *first_level(const sw_texture_t *tex, bool *a8) {
   uint8_t *alpha = malloc(count);
   if (!alpha) return NULL;
   uint8_t white = 255;
-  for (size_t i = 0; i < count; i++) {
+  size_t i = 0;
+#if defined(__ARM_NEON)
+  // gcc doesn't vectorize the loop below, which is most of a first draw of a font
+  uint8x16_t lowest = vdupq_n_u8(255);
+  for (; i + 16 <= count; i += 16) {
+    uint8x16x2_t gray_alpha = vld2q_u8(pixels + 2 * i);
+    lowest = vminq_u8(lowest, gray_alpha.val[0]);
+    vst1q_u8(alpha + i, gray_alpha.val[1]);
+  }
+  if (vminvq_u8(lowest) != 255) white = 0;
+#endif
+  for (; i < count; i++) {
     white &= pixels[2 * i];
     alpha[i] = pixels[2 * i + 1];
   }
