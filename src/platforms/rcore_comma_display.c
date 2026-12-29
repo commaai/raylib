@@ -1,10 +1,12 @@
 // the panel of comma devices for raylib's software renderer, included by rcore_comma.c.
-// rlsw draws into a landscape target, which is turned into one of two portrait panel buffers to flip to.
-// the target is rlsw's framebuffer, so its rows are bottom up like GL's, and the turn flips them too.
-// on the 4.9 kernel the display's rotator does it, with ION buffers. mainline has neither, there the CPU does it
+// rlsw draws into a landscape target, which the display's rotator turns into one of two portrait panel buffers to flip to.
+// the target is rlsw's framebuffer, so its rows are bottom up like GL's, and the rotator flips them too.
+// the buffers come from ION on the 4.9 kernel, and from the dma-buf heap on mainline
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <drm_fourcc.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <linux/videodev2.h>
 
 // the msm ION interface of the 4.9 kernel (linux/ion.h, linux/msm_ion.h)
@@ -41,28 +43,21 @@ struct ion_flush_data {
 
 typedef struct {
   int fd;
-  ion_user_handle_t handle;
+  ion_user_handle_t handle;  // only on 4.9
   uint8_t *map;
   size_t size;
-} ion_buffer;
-
-typedef struct {
-  uint32_t handle;  // on the platform's own DRM fd
-  uint32_t pitch;
-  uint8_t *map;     // write-combined
-  size_t size;
-} dumb_buffer;
+} display_buffer;
 
 static struct {
-  uint8_t *pixels;  // of the target
-  int ion_fd, rotator_fd;  // -1 on mainline
-  ion_buffer target, panel[2];
-  dumb_buffer dumb[2];  // the panel buffers on mainline
+  int ion_fd, heap_fd;  // only the kernel's one is open
+  int rotator_fd;
+  enum v4l2_memory rotator_memory;
+  display_buffer target, panel[2];
   uint32_t framebuffers[2];  // of the panel buffers, on the platform's own DRM fd
   int back;
-} display = {.ion_fd = -1, .rotator_fd = -1};
+} display = {.ion_fd = -1, .heap_fd = -1, .rotator_fd = -1};
 
-static int ion_alloc(ion_buffer *buffer, size_t size, bool cached) {
+static int ion_alloc(display_buffer *buffer, size_t size, bool cached) {
   struct ion_allocation_data alloc = {.len = size, .align = 4096, .heap_id_mask = 1 << ION_IOMMU_HEAP_ID,
                                       .flags = cached ? ION_FLAG_CACHED : 0};
   if (ioctl(display.ion_fd, ION_IOC_ALLOC, &alloc)) return -errno;
@@ -71,6 +66,19 @@ static int ion_alloc(ion_buffer *buffer, size_t size, bool cached) {
   struct ion_fd_data share = {.handle = alloc.handle};
   if (ioctl(display.ion_fd, ION_IOC_SHARE, &share)) return -errno;
   buffer->fd = share.fd;
+  return 0;
+}
+
+static int buffer_alloc(display_buffer *buffer, size_t size, bool cached) {
+  if (display.heap_fd >= 0) {
+    // always cached
+    struct dma_heap_allocation_data alloc = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
+    if (ioctl(display.heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) return -errno;
+    buffer->fd = alloc.fd;
+  } else {
+    int ret = ion_alloc(buffer, size, cached);
+    if (ret) return ret;
+  }
   buffer->size = size;
 
   void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, buffer->fd, 0);
@@ -79,53 +87,25 @@ static int ion_alloc(ion_buffer *buffer, size_t size, bool cached) {
   return 0;
 }
 
-static void ion_free(ion_buffer *buffer) {
+static void buffer_free(display_buffer *buffer) {
   if (buffer->map) munmap(buffer->map, buffer->size);
   if (buffer->size) close(buffer->fd);
   if (buffer->handle) ioctl(display.ion_fd, ION_IOC_FREE, &(struct ion_handle_data){.handle = buffer->handle});
-  *buffer = (ion_buffer){0};
-}
-
-static int dumb_alloc(dumb_buffer *buffer, int width, int height) {
-  uint64_t size, offset;
-  if (drmModeCreateDumbBuffer(platform.drm.render_fd, width, height, 32, 0, &buffer->handle, &buffer->pitch, &size)) return -errno;
-  if (drmModeMapDumbBuffer(platform.drm.render_fd, buffer->handle, &offset)) return -errno;
-  void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, platform.drm.render_fd, offset);
-  if (map == MAP_FAILED) return -errno;
-  buffer->map = map;
-  buffer->size = size;
-  return 0;
-}
-
-static void dumb_free(dumb_buffer *buffer) {
-  if (buffer->map) munmap(buffer->map, buffer->size);
-  if (buffer->handle) drmModeDestroyDumbBuffer(platform.drm.render_fd, buffer->handle);
-  *buffer = (dumb_buffer){0};
-}
-
-static int add_framebuffer(int i, uint32_t handle, uint32_t pitch) {
-  uint32_t handles[4] = {handle};
-  uint32_t pitches[4] = {pitch};
-  uint32_t offsets[4] = {0};
-  return drmModeAddFB2(platform.drm.render_fd, platform.drm.mode.hdisplay, platform.drm.mode.vdisplay, DRM_FORMAT_ABGR8888,
-                       handles, pitches, offsets, &display.framebuffers[i], 0) ? -errno : 0;
+  *buffer = (display_buffer){0};
 }
 
 static void display_close(void) {
   // the framebuffers go with the platform's DRM fd
-  for (int i = 0; i < 2; i++) ion_free(&display.panel[i]);
-  ion_free(&display.target);
-  if (display.ion_fd < 0) {
-    for (int i = 0; i < 2; i++) dumb_free(&display.dumb[i]);
-    free(display.pixels);
-  }
+  for (int i = 0; i < 2; i++) buffer_free(&display.panel[i]);
+  buffer_free(&display.target);
   if (display.rotator_fd >= 0) close(display.rotator_fd);
   if (display.ion_fd >= 0) close(display.ion_fd);
+  if (display.heap_fd >= 0) close(display.heap_fd);
   memset(&display, 0, sizeof(display));
-  display.ion_fd = display.rotator_fd = -1;
+  display.ion_fd = display.heap_fd = display.rotator_fd = -1;
 }
 
-static int rotator_setup(void) {
+static int display_setup(void) {
   int panel_width = platform.drm.mode.hdisplay;
   int panel_height = platform.drm.mode.vdisplay;
   struct v4l2_control rotate = {.id = V4L2_CID_ROTATE, .value = platform.canonical_zero ? 270 : 90};
@@ -140,20 +120,24 @@ static int rotator_setup(void) {
   if (in.fmt.pix.bytesperline != (uint32_t)panel_height * 4) return -EINVAL;  // rlsw's rows aren't padded
 
   // the target is read back while drawing, so it's cached and cleaned before each rotation
-  int ret = ion_alloc(&display.target, in.fmt.pix.sizeimage, true);
+  int ret = buffer_alloc(&display.target, in.fmt.pix.sizeimage, true);
   if (ret) return ret;
-  display.pixels = display.target.map;
   for (int i = 0; i < 2; i++) {
-    ret = ion_alloc(&display.panel[i], out.fmt.pix.sizeimage, false);
+    ret = buffer_alloc(&display.panel[i], out.fmt.pix.sizeimage, false);
     if (ret) return ret;
     uint32_t handle;
     if (drmPrimeFDToHandle(platform.drm.render_fd, display.panel[i].fd, &handle)) return -errno;
-    ret = add_framebuffer(i, handle, out.fmt.pix.bytesperline);
-    if (ret) return ret;
+    uint32_t handles[4] = {handle};
+    uint32_t pitches[4] = {out.fmt.pix.bytesperline};
+    uint32_t offsets[4] = {0};
+    if (drmModeAddFB2(platform.drm.render_fd, panel_width, panel_height, DRM_FORMAT_ABGR8888, handles, pitches, offsets,
+                      &display.framebuffers[i], 0)) return -errno;
   }
 
-  struct v4l2_requestbuffers requests[2] = {{.count = 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_USERPTR},
-                                            {.count = 2, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_USERPTR}};
+  // the 4.9 rotator takes the dmabuf fd as the user pointer
+  display.rotator_memory = display.ion_fd >= 0 ? V4L2_MEMORY_USERPTR : V4L2_MEMORY_DMABUF;
+  struct v4l2_requestbuffers requests[2] = {{.count = 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = display.rotator_memory},
+                                            {.count = 2, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = display.rotator_memory}};
   for (int i = 0; i < 2; i++) {
     if (ioctl(display.rotator_fd, VIDIOC_REQBUFS, &requests[i])) return -errno;
     if (ioctl(display.rotator_fd, VIDIOC_STREAMON, &requests[i].type)) return -errno;
@@ -191,29 +175,14 @@ static int find_primary_plane(void) {
   return platform.drm.fb_id_prop ? 0 : -ENODEV;
 }
 
-static int dumb_setup(void) {
-  int panel_width = platform.drm.mode.hdisplay;
-  int panel_height = platform.drm.mode.vdisplay;
-  display.pixels = malloc((size_t)panel_width * panel_height * 4);
-  if (!display.pixels) return -ENOMEM;
-  for (int i = 0; i < 2; i++) {
-    int ret = dumb_alloc(&display.dumb[i], panel_width, panel_height);
-    if (!ret) ret = add_framebuffer(i, display.dumb[i].handle, display.dumb[i].pitch);
-    if (ret) return ret;
-  }
-  return find_primary_plane();
-}
-
 // 0 or a negative errno
 static int display_init(void) {
-  int ret;
   display.ion_fd = open("/dev/ion", O_RDWR | O_CLOEXEC);
-  if (display.ion_fd >= 0) {
-    display.rotator_fd = open("/dev/video2", O_RDWR | O_CLOEXEC);  // sde_rotator, a v4l2 mem2mem device
-    ret = display.rotator_fd < 0 ? -errno : rotator_setup();
-  } else {
-    ret = errno == ENOENT ? dumb_setup() : -errno;
-  }
+  if (display.ion_fd < 0) display.heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+  if (display.ion_fd < 0 && display.heap_fd < 0) return -errno;
+  display.rotator_fd = open("/dev/video2", O_RDWR | O_CLOEXEC);  // sde_rotator, a v4l2 mem2mem device
+  int ret = display.rotator_fd < 0 ? -errno : display_setup();
+  if (!ret && display.heap_fd >= 0) ret = find_primary_plane();
   if (ret) display_close();
   return ret;
 }
@@ -221,7 +190,7 @@ static int display_init(void) {
 // the target to draw into, when it's width x height
 static uint8_t *display_target(int width, int height) {
   bool fits = width == platform.drm.mode.vdisplay && height == platform.drm.mode.hdisplay;
-  return fits ? display.pixels : NULL;
+  return fits ? display.target.map : NULL;
 }
 
 // set a property of the CRTC to a blob, or clear it when data is NULL. 0 or a negative errno
@@ -247,16 +216,17 @@ static int set_crtc_blob(const char *name, const void *data, uint32_t size) {
   return ret;
 }
 
-static int rotator_queue(int type, int index, const ion_buffer *buffer) {
-  // the rotator takes the dmabuf fd as the user pointer
-  struct v4l2_buffer queued = {.type = type, .memory = V4L2_MEMORY_USERPTR, .index = index, .m.userptr = buffer->fd,
-                               .length = buffer->size, .bytesused = buffer->size};
+static int rotator_queue(int type, int index, const display_buffer *buffer) {
+  struct v4l2_buffer queued = {.type = type, .memory = display.rotator_memory, .index = index, .length = buffer->size,
+                               .bytesused = buffer->size};
+  if (display.rotator_memory == V4L2_MEMORY_USERPTR) queued.m.userptr = buffer->fd;
+  else queued.m.fd = buffer->fd;
   return ioctl(display.rotator_fd, VIDIOC_QBUF, &queued) ? -errno : 0;
 }
 
 static int rotator_wait(int type) {
-  struct v4l2_buffer done = {.type = type, .memory = V4L2_MEMORY_USERPTR};
-  if (ioctl(display.rotator_fd, VIDIOC_DQBUF, &done)) return -errno;
+  struct v4l2_buffer done = {.type = type, .memory = display.rotator_memory};
+  while (ioctl(display.rotator_fd, VIDIOC_DQBUF, &done)) if (errno != EINTR) return -errno;
   return done.flags & V4L2_BUF_FLAG_ERROR ? -EIO : 0;
 }
 
@@ -270,48 +240,29 @@ static void rotator_restart(void) {
   ioctl(display.rotator_fd, VIDIOC_STREAMON, &capture);
 }
 
-static int rotator_rotate(void) {
+// write what was drawn from the CPU's caches to memory, for the rotator
+static int clean_target(void) {
+  if (display.heap_fd >= 0) {
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
+    return ioctl(display.target.fd, DMA_BUF_IOCTL_SYNC, &sync) ? -errno : 0;
+  }
   struct ion_flush_data flush = {.handle = display.target.handle, .vaddr = display.target.map, .length = display.target.size};
   struct ion_custom_data clean = {.cmd = ION_IOC_CLEAN_CACHES, .arg = (uintptr_t)&flush};
-  if (ioctl(display.ion_fd, ION_IOC_CUSTOM, &clean)) return -errno;
-
-  int ret = rotator_queue(V4L2_BUF_TYPE_VIDEO_OUTPUT, 0, &display.target);
-  if (!ret) ret = rotator_queue(V4L2_BUF_TYPE_VIDEO_CAPTURE, display.back, &display.panel[display.back]);
-  if (!ret) ret = rotator_wait(V4L2_BUF_TYPE_VIDEO_CAPTURE);
-  if (!ret) ret = rotator_wait(V4L2_BUF_TYPE_VIDEO_OUTPUT);
-  if (ret) rotator_restart();
-  return ret;
-}
-
-// what the rotator does: panel pixel (x, y) is column y of the target's row x, or both from the other end when the panel is
-// mounted the other way around. in square tiles, so the reads stay in cache, and the write-combined writes go along the rows
-static void cpu_rotate(void) {
-  enum { TILE = 32 };
-  int width = platform.drm.mode.hdisplay;
-  int height = platform.drm.mode.vdisplay;
-  const uint32_t *target = (const uint32_t *)display.pixels;
-  const dumb_buffer *panel = &display.dumb[display.back];
-  bool flip = platform.canonical_zero;
-  for (int y0 = 0; y0 < height; y0 += TILE) {
-    for (int x0 = 0; x0 < width; x0 += TILE) {
-      for (int y = y0; y < y0 + TILE && y < height; y++) {
-        uint32_t *out = (uint32_t *)(panel->map + (size_t)y * panel->pitch);
-        int column = flip ? height - 1 - y : y;
-        for (int x = x0; x < x0 + TILE && x < width; x++) {
-          out[x] = target[(size_t)(flip ? width - 1 - x : x) * height + column];
-        }
-      }
-    }
-  }
+  return ioctl(display.ion_fd, ION_IOC_CUSTOM, &clean) ? -errno : 0;
 }
 
 // rotate the target into the back panel buffer, and give its framebuffer to flip to. 0 or a negative errno
 static int display_rotate(uint32_t *framebuffer) {
-  if (display.ion_fd >= 0) {
-    int ret = rotator_rotate();
-    if (ret) return ret;
-  } else {
-    cpu_rotate();
+  int ret = clean_target();
+  if (ret) return ret;
+
+  ret = rotator_queue(V4L2_BUF_TYPE_VIDEO_OUTPUT, 0, &display.target);
+  if (!ret) ret = rotator_queue(V4L2_BUF_TYPE_VIDEO_CAPTURE, display.back, &display.panel[display.back]);
+  if (!ret) ret = rotator_wait(V4L2_BUF_TYPE_VIDEO_CAPTURE);
+  if (!ret) ret = rotator_wait(V4L2_BUF_TYPE_VIDEO_OUTPUT);
+  if (ret) {
+    rotator_restart();
+    return ret;
   }
   *framebuffer = display.framebuffers[display.back];
   return 0;

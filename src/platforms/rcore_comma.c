@@ -956,7 +956,7 @@ int InitPlatform(void) {
   CORE.Window.display.width = CORE.Window.screen.width;
   CORE.Window.display.height = CORE.Window.screen.height;
 
-  // drawn in landscape, the display turns it to the panel
+  // drawn in landscape, the display's rotator turns it to the panel
   CORE.Window.currentFbo.width = CORE.Window.screen.width;
   CORE.Window.currentFbo.height = CORE.Window.screen.height;
   CORE.Window.render.width = CORE.Window.currentFbo.width;
